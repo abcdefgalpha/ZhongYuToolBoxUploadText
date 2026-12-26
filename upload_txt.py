@@ -16,20 +16,41 @@ r"""中育云笔记文字上传器（使用官方 MDB 模板）。
 1. 复制模板 MDB，用 ObjectBox Python SDK 修改
    ``TextInfoEntity.content``、``PageEntity.dirName``、``BlackBoardEntity.dir``，
    并同步修改 MDB 里文字图元的 ``GraphAdd.outRect``；
-2. 复用模板 snapshot 的图元 ID、source 文件名和矩阵，只替换文字、局部矩形和字号；
-3. 按模板截图尺寸重新生成截图；
+2. 复用模板 snapshot 的图元 ID、source 文件名和矩阵缩放/旋转，替换文字、
+   局部矩形和字号，并把矩阵平移设为新的文字坐标；
+3. 按新的文字坐标和字号重新生成截图；
 4. 以官方客户端实际使用的 4 文件 MDB 布局上传。
+
+文字默认从页面左上角 ``(88, 88)`` 开始，四边留白默认均为 88 像素，可用
+``--margin-left``、``--margin-top``、``--margin-right``、``--margin-bottom``
+调整。
+
+文本按整页顺序分组：每个笔记最多 99 页。超过 99 页时拆成多个笔记，
+名称自动追加 ``（1/N）``、``（2/N）``……；每个笔记仍使用独立的 fileId。
+上传默认把笔记放到云端文件夹 ``/tool/book`` 下；传 ``--parent-id`` 时
+直接使用该 fileId，跳过路径解析。
 
 访问网络的行为
 --------------
 默认只写本地文件，不发任何请求。只有显式传 ``--execute`` 才会访问：
 
+    POST <base>/api/TokenAuth/Login              # 使用账号密码时获取 token
+    GET  <base>/CloudNotes/api/Notes/GetAll      # 仅解析 --folder-path 时
     POST <base>/api/services/app/ObjectStorage/GenerateTokenV2Async
     PUT  <OSS 临时凭证返回的地址>
     POST <base>/CloudNotes/api/Resources/AddOrUpdate
     POST <base>/CloudNotes/api/Notes/AddOrUpdate
 
-需要手动提供 Bearer token；脚本不做登录/刷新。token 不会写入任何产物。
+认证方式二选一：直接提供 Bearer token，或提供中育用户名和密码由脚本登录获取
+token（也可同时提供 token 和账号密码，便于 token 失效后自动重新登录）。
+使用账号密码时，一次 HTTP 401 只会触发一次重新登录并重试当前请求；重新登录
+失败、或重试后仍返回 401 时立即退出，不会循环重试。
+
+认证配置的优先级为：命令行参数 > .env > 环境变量。脚本会先读当前工作目录的
+``.env``，不存在时再读脚本所在目录的 ``.env``；支持的键名以
+``ZY_USERNAME``、``ZY_PASSWORD``、``ZY_TOKEN``、``ZY_USER_ID`` 为主，也兼容
+``username``、``password``、``token``、``userid``（以及 ``user_id``、
+``user-id``）。token 和密码不会写入任何产物。
 
 依赖
 ----
@@ -53,7 +74,17 @@ workspace/note91_template/native 是从 /test/91 重新下载的四个文件。
     python upload_txt.py --text-file .\sample.txt --name "文字笔记" `
         --user-id 32619 --output-dir .\upload_txt_out
 
-    # 确认后再手动联调上传
+    # 多页文本可并行生成（默认 --jobs 1）
+    python upload_txt.py --text-file .\sample.txt --name "文字笔记" `
+        --user-id 32619 --jobs 8 --output-dir .\upload_txt_out
+
+    # 确认后使用账号密码自动登录并上传
+    $env:ZY_USERNAME = "<中育用户名>"
+    $env:ZY_PASSWORD = "<中育密码>"
+    python upload_txt.py --text-file .\sample.txt --name "文字笔记" `
+        --user-id 32619 --output-dir .\upload_txt_out --execute
+
+    # 或者直接使用已有 token（token 失效时可用账号密码自动重新登录一次）
     $env:ZY_TOKEN = "<token 本身，不带 Bearer>"
     python upload_txt.py --text-file .\sample.txt --name "文字笔记" `
         --user-id 32619 --output-dir .\upload_txt_out --execute
@@ -66,6 +97,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -79,11 +111,12 @@ import urllib.error
 import urllib.request
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 DEFAULT_API_BASE = "http://sxz.api.zykj.org"
@@ -93,10 +126,174 @@ NOTE_ROOT_PREFIX = (
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE_DIR = SCRIPT_DIR / "note91_template" / "native"
 
+DEFAULT_LEFT_MARGIN = 88.0
+DEFAULT_TOP_MARGIN = 88.0
 DEFAULT_RIGHT_MARGIN = 88.0
 DEFAULT_BOTTOM_MARGIN = 88.0
 DEFAULT_LINE_HEIGHT_RATIO = 1.34
+DEFAULT_FOLDER_PATH = "/tool/book"
+MAX_PAGES_PER_NOTE = 99
+DEFAULT_WAITING_TIME = 30.0
 MAX_TEXT_CHARS = 5_000_000
+
+_AUTH_DOTENV_KEYS: dict[str, tuple[str, ...]] = {
+    "username": ("ZY_USERNAME", "username", "USERNAME"),
+    "password": ("ZY_PASSWORD", "password", "PASSWORD"),
+    "token": ("ZY_TOKEN", "token", "TOKEN"),
+    "user_id": (
+        "ZY_USER_ID",
+        "userid",
+        "user_id",
+        "user-id",
+        "USERID",
+        "USER_ID",
+        "userId",
+    ),
+}
+
+
+def _dotenv_candidates() -> list[Path]:
+    """当前目录优先；当前目录没有 .env 时再看脚本目录。"""
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path.cwd() / ".env")
+    except OSError:
+        pass
+    candidates.append(SCRIPT_DIR / ".env")
+
+    unique: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved not in unique:
+            unique.append(resolved)
+    return unique
+
+
+def _parse_dotenv_value(raw: str) -> tuple[str | None, str | None]:
+    raw = raw.strip()
+    if not raw:
+        return "", None
+    if raw[0] not in ("'", '"'):
+        comment = re.search(r"\s#", raw)
+        if comment is not None:
+            raw = raw[: comment.start()].rstrip()
+        return raw, None
+
+    quote = raw[0]
+    if quote == "'":
+        end = raw.find("'", 1)
+        if end < 0:
+            return None, "单引号未闭合"
+        value = raw[1:end]
+        rest = raw[end + 1 :].strip()
+    else:
+        chars: list[str] = []
+        escapes = {
+            '"': '"',
+            "\\": "\\",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+        }
+        index = 1
+        end = -1
+        while index < len(raw):
+            char = raw[index]
+            if char == '"':
+                end = index
+                break
+            if char == "\\" and index + 1 < len(raw):
+                next_char = raw[index + 1]
+                if next_char in escapes:
+                    chars.append(escapes[next_char])
+                else:
+                    chars.append("\\")
+                    chars.append(next_char)
+                index += 2
+                continue
+            chars.append(char)
+            index += 1
+        if end < 0:
+            return None, "双引号未闭合"
+        value = "".join(chars)
+        rest = raw[end + 1 :].strip()
+
+    if rest and not rest.startswith("#"):
+        return None, "引号后有多余内容"
+    return value, None
+
+
+def _read_dotenv_file(path: Path) -> dict[str, str]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as error:
+        print(
+            f"警告：无法读取 .env 文件 {path}：{error}",
+            file=sys.stderr,
+        )
+        return {}
+
+    values: dict[str, str] = {}
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        export_match = re.match(r"export\s+", line)
+        if export_match is not None:
+            line = line[export_match.end() :].lstrip()
+            if not line or line.startswith("#"):
+                continue
+
+        if "=" not in line:
+            print(
+                f"警告：.env 文件 {path} 第 {line_number} 行缺少 '='，已忽略",
+                file=sys.stderr,
+            )
+            continue
+
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", key):
+            print(
+                f"警告：.env 文件 {path} 第 {line_number} 行键名无效，已忽略",
+                file=sys.stderr,
+            )
+            continue
+
+        value, error = _parse_dotenv_value(raw_value)
+        if error is not None:
+            print(
+                f"警告：.env 文件 {path} 第 {line_number} 行{error}，已忽略",
+                file=sys.stderr,
+            )
+            continue
+
+        values[key] = value or ""
+    return values
+
+
+def _load_dotenv_auth() -> dict[str, str]:
+    for candidate in _dotenv_candidates():
+        if candidate.is_file():
+            return _read_dotenv_file(candidate)
+    return {}
+
+
+def _dotenv_auth_default(
+    values: dict[str, str],
+    field: str,
+    env_name: str,
+) -> str:
+    for key in _AUTH_DOTENV_KEYS[field]:
+        value = values.get(key)
+        if value:
+            return value
+    return os.environ.get(env_name, "")
+
 
 _ZY_KEY_TABLE = (
     ":F0wKU!Qg3}UkbW+w[:9|D3-5h=:T;7t#_GZ4#G;~ZNSq{8;}QIP>'{q.lje"
@@ -105,6 +302,10 @@ _ZY_KEY_TABLE = (
 
 class UploadTxtError(RuntimeError):
     """可预期的业务、格式或网络错误。"""
+
+
+class _UnauthorizedError(UploadTxtError):
+    """服务端返回 HTTP 401，表示当前 token 失效或无效。"""
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +357,10 @@ def _make_aes_sbox() -> tuple[int, ...]:
 
 
 _AES_SBOX = _make_aes_sbox()
+_AES_INV_SBOX = tuple(
+    next(index for index, value in enumerate(_AES_SBOX) if value == target)
+    for target in range(256)
+)
 
 
 def _expand_aes128_key(key: bytes) -> list[bytes]:
@@ -219,6 +424,67 @@ def _aes_encrypt_block(block: bytes, round_keys: list[bytes]) -> bytes:
     return state
 
 
+def _aes_inv_shift_rows(state: bytes) -> bytes:
+    out = bytearray(16)
+    for row in range(4):
+        for column in range(4):
+            out[row + 4 * column] = state[
+                row + 4 * ((column - row) % 4)
+            ]
+    return bytes(out)
+
+
+def _aes_inv_sub_bytes(state: bytes) -> bytes:
+    return bytes(_AES_INV_SBOX[byte] for byte in state)
+
+
+def _aes_inv_mix_columns(state: bytes) -> bytes:
+    out = bytearray(16)
+    for column in range(4):
+        offset = column * 4
+        a0, a1, a2, a3 = state[offset:offset + 4]
+        out[offset + 0] = (
+            _gf_mul(a0, 14)
+            ^ _gf_mul(a1, 11)
+            ^ _gf_mul(a2, 13)
+            ^ _gf_mul(a3, 9)
+        )
+        out[offset + 1] = (
+            _gf_mul(a0, 9)
+            ^ _gf_mul(a1, 14)
+            ^ _gf_mul(a2, 11)
+            ^ _gf_mul(a3, 13)
+        )
+        out[offset + 2] = (
+            _gf_mul(a0, 13)
+            ^ _gf_mul(a1, 9)
+            ^ _gf_mul(a2, 14)
+            ^ _gf_mul(a3, 11)
+        )
+        out[offset + 3] = (
+            _gf_mul(a0, 11)
+            ^ _gf_mul(a1, 13)
+            ^ _gf_mul(a2, 9)
+            ^ _gf_mul(a3, 14)
+        )
+    return bytes(out)
+
+
+def _aes_decrypt_block(block: bytes, round_keys: list[bytes]) -> bytes:
+    if len(block) != 16:
+        raise ValueError("AES block must be exactly 16 bytes")
+    state = _aes_add_round_key(block, round_keys[10])
+    for round_index in range(9, 0, -1):
+        state = _aes_inv_shift_rows(state)
+        state = _aes_inv_sub_bytes(state)
+        state = _aes_add_round_key(state, round_keys[round_index])
+        state = _aes_inv_mix_columns(state)
+    state = _aes_inv_shift_rows(state)
+    state = _aes_inv_sub_bytes(state)
+    state = _aes_add_round_key(state, round_keys[0])
+    return state
+
+
 def aes_ecb_pkcs7_base64(plaintext: str, key: str) -> str:
     key_bytes = key.encode("utf-8")
     if len(key_bytes) != 16:
@@ -231,6 +497,31 @@ def aes_ecb_pkcs7_base64(plaintext: str, key: str) -> str:
     for offset in range(0, len(data), 16):
         encrypted.extend(_aes_encrypt_block(data[offset:offset + 16], round_keys))
     return base64.b64encode(bytes(encrypted)).decode("ascii")
+
+
+def aes_ecb_pkcs7_base64_decrypt(cipher_base64: str, key: str) -> str:
+    """解密工具箱 ZyAes 的 Base64 密文（AES-128-ECB/PKCS7）。"""
+    key_bytes = key.encode("utf-8")
+    if len(key_bytes) != 16:
+        raise ValueError("AES-128 key must be exactly 16 UTF-8 bytes")
+    try:
+        data = base64.b64decode(cipher_base64.strip(), validate=True)
+    except Exception as error:
+        raise ValueError("密文不是合法 Base64") from error
+    if not data or len(data) % 16:
+        raise ValueError("密文长度不是 AES 块的整数倍")
+    round_keys = _expand_aes128_key(key_bytes)
+    decrypted = bytearray()
+    for offset in range(0, len(data), 16):
+        decrypted.extend(
+            _aes_decrypt_block(data[offset:offset + 16], round_keys)
+        )
+    padding = decrypted[-1]
+    if not 1 <= padding <= 16:
+        raise ValueError("PKCS7 填充无效")
+    if decrypted[-padding:] != bytes([padding]) * padding:
+        raise ValueError("PKCS7 填充无效")
+    return bytes(decrypted[:-padding]).decode("utf-8")
 
 
 def zy_aes_key_for(day: date) -> str:
@@ -628,6 +919,26 @@ def _template_info(root: Path) -> TemplateInfo:
     )
 
 
+def _matrix_with_translation(
+    matrix_raw: bytes | None,
+    x: float,
+    y: float,
+) -> bytes:
+    if matrix_raw is None:
+        fields = [
+            (2, 5, struct.pack("<f", 1.0)),
+            (4, 5, struct.pack("<f", x)),
+            (6, 5, struct.pack("<f", 1.0)),
+            (7, 5, struct.pack("<f", y)),
+            (10, 5, struct.pack("<f", 1.0)),
+        ]
+    else:
+        fields = _pb_fields(bytes(matrix_raw))
+        fields = _pb_replace(fields, 4, struct.pack("<f", x), 5)
+        fields = _pb_replace(fields, 7, struct.pack("<f", y), 5)
+    return _pb_encode(fields)
+
+
 def _snapshot_for_page(
     template: TemplateInfo,
     *,
@@ -635,7 +946,13 @@ def _snapshot_for_page(
     box_width: float,
     box_height: float,
     font_size: float,
+    text_x: float | None = None,
+    text_y: float | None = None,
 ) -> bytes:
+    if text_x is None:
+        text_x = template.trans_x
+    if text_y is None:
+        text_y = template.trans_y
     top = _pb_fields(template.snapshot)
     graph_raw = _pb_first(top, 2)
     if graph_raw is None:
@@ -662,6 +979,16 @@ def _snapshot_for_page(
             )
         child = _pb_replace(
             child, 3, _pb_rect(0.0, 0.0, box_width, box_height)
+        )
+        matrix_raw = _pb_first(child, 4)
+        child = _pb_replace(
+            child,
+            4,
+            _matrix_with_translation(
+                bytes(matrix_raw) if matrix_raw is not None else None,
+                text_x,
+                text_y,
+            ),
         )
         child = _pb_replace(child, 9, _pb_encode(paint))
         child = _pb_replace(
@@ -1091,11 +1418,24 @@ class GeneratedPage:
 
 
 @dataclass(frozen=True)
+class PageLayout:
+    font_size: float
+    line_height: float
+    box_width: float
+    box_height: float
+    text_x: float = DEFAULT_LEFT_MARGIN
+    text_y: float = DEFAULT_TOP_MARGIN
+
+
+@dataclass(frozen=True)
 class NotePlan:
     file_id: str
     name: str
     user_id: str
     parent_id: str
+    folder_path: str
+    chunk_index: int
+    chunk_count: int
     logical_note_root: str
     pages: tuple[GeneratedPage, ...]
     files: tuple[GeneratedFile, ...]
@@ -1126,40 +1466,216 @@ def _logical_note_root(user_id: str, file_id: str) -> str:
     return f"{NOTE_ROOT_PREFIX}/{user_id}/note/{file_id}"
 
 
-def _build_plan(
-    *,
-    args: argparse.Namespace,
-    text: str,
-    template: TemplateInfo,
-    file_id: str,
-    user_id: str,
-    version_base: int,
-    timestamp: datetime,
-) -> NotePlan:
+def _format_duration(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes}m {int(round(seconds % 60)):02d}s"
+    hours = minutes // 60
+    return f"{hours}h {minutes % 60:02d}m"
+
+
+class _GenerationProgress:
+    """本地生成进度：终端内用进度条，重定向时按页输出。"""
+
+    _BAR_WIDTH = 24
+
+    def __init__(
+        self,
+        stream: Any | None = None,
+        *,
+        eta_warmup_pages: float = 0.5,
+    ) -> None:
+        self._stream = stream if stream is not None else sys.stdout
+        self._is_tty = bool(
+            getattr(self._stream, "isatty", lambda: False)()
+        )
+        self._total = 0
+        self._last_line_length = 0
+        self._last_completed_pages = -1
+        self._started = time.monotonic()
+        self._drawn = False
+        self._eta_seconds: float | None = None
+        self._eta_warmup_pages = max(0.5, float(eta_warmup_pages))
+
+    def _estimate_remaining(self, done: float, total: int, elapsed: float) -> float | None:
+        if done >= total:
+            self._eta_seconds = 0.0
+            return 0.0
+        # 顺序模式前 0.5 页不预估；并行模式等首批 worker 完成后再估算。
+        warmup = min(self._eta_warmup_pages, max(0.5, total - 1.0))
+        if done < warmup or elapsed < 0.05:
+            return self._eta_seconds
+        raw = max(0.0, elapsed * (total - done) / done)
+        if self._eta_seconds is None:
+            self._eta_seconds = raw
+        else:
+            self._eta_seconds = self._eta_seconds * 0.65 + raw * 0.35
+        return self._eta_seconds
+
+    def update(self, done: float, total: int, detail: str) -> None:
+        if total <= 0:
+            return
+        self._total = total
+        done = min(float(total), max(0.0, float(done)))
+        fraction = done / total
+        percent = int(fraction * 100)
+        elapsed = time.monotonic() - self._started
+        eta = self._estimate_remaining(done, total, elapsed)
+        eta_text = (
+            "预计剩余 --"
+            if eta is None
+            else f"预计剩余 {_format_duration(eta)}"
+        )
+        if self._is_tty:
+            self._draw(percent, done, total, detail, elapsed, eta_text)
+            return
+        completed = min(total, int(done))
+        if completed != self._last_completed_pages:
+            self._stream.write(
+                f"[生成] {percent:3d}%  {completed}/{total}  {detail}  "
+                f"用时 {_format_duration(elapsed)}  {eta_text}\n"
+            )
+            self._stream.flush()
+            self._last_completed_pages = completed
+
+    def _draw(
+        self,
+        percent: int,
+        done: float,
+        total: int,
+        detail: str,
+        elapsed: float,
+        eta_text: str,
+    ) -> None:
+        filled = int(self._BAR_WIDTH * min(1.0, max(0.0, done / total)))
+        bar = "#" * filled + "-" * (self._BAR_WIDTH - filled)
+        current_page = min(total, max(1, math.ceil(done)))
+        line = (
+            f"[生成] [{bar}] {percent:3d}%  "
+            f"第 {current_page}/{total} 页  "
+            f"{detail}  用时 {_format_duration(elapsed)}  {eta_text}"
+        )
+        padding = max(0, self._last_line_length - len(line))
+        self._stream.write("\r" + line + (" " * padding))
+        self._stream.flush()
+        self._last_line_length = len(line)
+        self._drawn = True
+
+    def set_detail(self, detail: str) -> None:
+        if self._total:
+            self.update(float(self._total), self._total, detail)
+
+    def finish(self) -> None:
+        if self._is_tty and self._drawn:
+            self._stream.write("\n")
+            self._stream.flush()
+            self._drawn = False
+
+
+def _page_layout(args: argparse.Namespace, template: TemplateInfo) -> PageLayout:
     font_size = float(args.font_size or template.default_font_size)
     line_height = font_size * float(args.line_height_ratio)
+    left_margin = float(getattr(args, "margin_left", DEFAULT_LEFT_MARGIN))
+    top_margin = float(getattr(args, "margin_top", DEFAULT_TOP_MARGIN))
     right_margin = float(args.margin_right)
     bottom_margin = float(args.margin_bottom)
-    box_width = template.page_width - template.trans_x - right_margin
-    box_height = template.page_height - template.trans_y - bottom_margin
+    box_width = template.page_width - left_margin - right_margin
+    box_height = template.page_height - top_margin - bottom_margin
     if box_width < 80 or box_height < 80:
         raise UploadTxtError(
             "模板页面剩余文字区域过小，请检查边距或模板尺寸"
         )
-
-    chunks = wrap_text(
-        text,
-        box_width=box_width,
-        box_height=box_height,
+    return PageLayout(
         font_size=font_size,
         line_height=line_height,
+        box_width=box_width,
+        box_height=box_height,
+        text_x=left_margin,
+        text_y=top_margin,
     )
-    pages: list[GeneratedPage] = []
-    files: list[GeneratedFile] = []
-    for page_index, chunk in enumerate(chunks):
+
+
+def _paginate_text(
+    text: str,
+    layout: PageLayout,
+) -> list[list[str]]:
+    chunks = wrap_text(
+        text,
+        box_width=layout.box_width,
+        box_height=layout.box_height,
+        font_size=layout.font_size,
+        line_height=layout.line_height,
+    )
+    return chunks
+
+
+def _split_page_groups(
+    chunks: list[list[str]],
+    *,
+    limit: int = MAX_PAGES_PER_NOTE,
+) -> list[list[list[str]]]:
+    if limit < 1:
+        raise UploadTxtError("每个笔记的页数上限必须大于 0")
+    return [
+        chunks[start:start + limit]
+        for start in range(0, len(chunks), limit)
+    ]
+
+
+def _build_plan(
+    *,
+    args: argparse.Namespace,
+    chunks: list[list[str]],
+    template: TemplateInfo,
+    file_id: str,
+    name: str,
+    user_id: str,
+    parent_id: str,
+    folder_path: str,
+    chunk_index: int,
+    chunk_count: int,
+    layout: PageLayout,
+    version_base: int,
+    timestamp: datetime,
+    on_progress: Callable[[float, int, str], None] | None = None,
+) -> NotePlan:
+    if not chunks:
+        raise UploadTxtError("没有可生成的页面")
+    if len(chunks) > MAX_PAGES_PER_NOTE:
+        raise UploadTxtError(
+            f"单个笔记最多 {MAX_PAGES_PER_NOTE} 页，"
+            f"当前 {len(chunks)} 页"
+        )
+    font_size = layout.font_size
+    line_height = layout.line_height
+    box_width = layout.box_width
+    box_height = layout.box_height
+    text_x = layout.text_x
+    text_y = layout.text_y
+    total_pages = len(chunks)
+    jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    parallel_mode = jobs > 1 and total_pages > 1
+    workers = min(jobs, total_pages) if parallel_mode else 1
+    if on_progress is not None:
+        on_progress(
+            0.0,
+            total_pages,
+            f"{workers} 路并行 · 准备生成" if parallel_mode else "准备生成",
+        )
+
+    def generate_page(
+        page_index: int,
+        chunk: list[str],
+        phase: Callable[[float, str], None] | None = None,
+    ) -> tuple[GeneratedPage, tuple[GeneratedFile, ...]]:
         version_id = str(version_base + page_index)
         page_id = str(uuid.uuid4())
         page_text = "\n".join(chunk)
+        if phase is not None:
+            phase(0.05, "写入 MDB")
         mdb_data, lock_data = _patch_page_mdb(
             template,
             content=page_text,
@@ -1171,79 +1687,131 @@ def _build_plan(
             box_width=box_width,
             box_height=box_height,
         )
+        if phase is not None:
+            phase(0.55, "生成 snapshot")
         snapshot = _snapshot_for_page(
             template,
             content=page_text,
             box_width=box_width,
             box_height=box_height,
             font_size=font_size,
+            text_x=text_x,
+            text_y=text_y,
         )
+        if phase is not None:
+            phase(0.65, "生成截图")
         screenshot = _screenshot_bytes(
             width=template.page_width,
             height=template.page_height,
             lines=chunk,
-            trans_x=template.trans_x,
-            trans_y=template.trans_y,
+            trans_x=text_x,
+            trans_y=text_y,
             font_size=font_size,
             line_height=line_height,
             color_argb=template.color_argb,
             font_path=args.screenshot_font,
         )
-        pages.append(
-            GeneratedPage(
+        page = GeneratedPage(
+            page_index=page_index,
+            version_id=version_id,
+            page_id=page_id,
+            line_count=len(chunk),
+            text_length=len(page_text),
+        )
+        page_files = (
+            GeneratedFile(
                 page_index=page_index,
                 version_id=version_id,
                 page_id=page_id,
-                line_count=len(chunk),
-                text_length=len(page_text),
-            )
+                local_relative=f"{page_id}/screenshot.png",
+                remote_relative="screenshot.png",
+                data=screenshot,
+                resource_type=2,
+            ),
+            GeneratedFile(
+                page_index=page_index,
+                version_id=version_id,
+                page_id=page_id,
+                local_relative=f"{page_id}/snapshot.bin",
+                remote_relative="snapshot.bin",
+                data=snapshot,
+                resource_type=1,
+            ),
+            GeneratedFile(
+                page_index=page_index,
+                version_id=version_id,
+                page_id=page_id,
+                local_relative="page_mdb/data.mdb",
+                remote_relative="data.mdb",
+                data=mdb_data,
+                resource_type=1,
+            ),
+            GeneratedFile(
+                page_index=page_index,
+                version_id=version_id,
+                page_id=page_id,
+                local_relative="page_mdb/lock.mdb",
+                remote_relative="lock.mdb",
+                data=lock_data,
+                resource_type=1,
+            ),
         )
-        files.extend(
-            [
-                GeneratedFile(
-                    page_index=page_index,
-                    version_id=version_id,
-                    page_id=page_id,
-                    local_relative=f"{page_id}/screenshot.png",
-                    remote_relative="screenshot.png",
-                    data=screenshot,
-                    resource_type=2,
-                ),
-                GeneratedFile(
-                    page_index=page_index,
-                    version_id=version_id,
-                    page_id=page_id,
-                    local_relative=f"{page_id}/snapshot.bin",
-                    remote_relative="snapshot.bin",
-                    data=snapshot,
-                    resource_type=1,
-                ),
-                GeneratedFile(
-                    page_index=page_index,
-                    version_id=version_id,
-                    page_id=page_id,
-                    local_relative="page_mdb/data.mdb",
-                    remote_relative="data.mdb",
-                    data=mdb_data,
-                    resource_type=1,
-                ),
-                GeneratedFile(
-                    page_index=page_index,
-                    version_id=version_id,
-                    page_id=page_id,
-                    local_relative="page_mdb/lock.mdb",
-                    remote_relative="lock.mdb",
-                    data=lock_data,
-                    resource_type=1,
-                ),
-            ]
-        )
+        return page, page_files
+
+    pages_by_index: dict[int, GeneratedPage] = {}
+    files_by_index: dict[int, tuple[GeneratedFile, ...]] = {}
+
+    if parallel_mode:
+        # Entity IDs/UIDs are bound once before workers share the schema objects.
+        _objectbox_schema()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(generate_page, page_index, chunk): page_index
+                for page_index, chunk in enumerate(chunks)
+            }
+            completed = 0
+            for future in as_completed(futures):
+                page, page_files = future.result()
+                pages_by_index[page.page_index] = page
+                files_by_index[page.page_index] = page_files
+                completed += 1
+                if on_progress is not None:
+                    on_progress(
+                        float(completed),
+                        total_pages,
+                        f"{workers} 路并行 · 完成",
+                    )
+    else:
+        for page_index, chunk in enumerate(chunks):
+            def phase(
+                value: float,
+                detail: str,
+                index: int = page_index,
+            ) -> None:
+                if on_progress is not None:
+                    on_progress(index + value, total_pages, detail)
+
+            page, page_files = generate_page(page_index, chunk, phase)
+            pages_by_index[page_index] = page
+            files_by_index[page_index] = page_files
+            if on_progress is not None:
+                on_progress(float(page_index + 1), total_pages, "完成")
+
+    pages = [pages_by_index[index] for index in range(total_pages)]
+    files = [
+        generated
+        for index in range(total_pages)
+        for generated in files_by_index[index]
+    ]
 
     return NotePlan(
         file_id=file_id,
-        name=args.name,
+        name=name,
         user_id=user_id,
-        parent_id=args.parent_id,
+        parent_id=parent_id,
+        folder_path=folder_path,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
         logical_note_root=_logical_note_root(user_id, file_id),
         pages=tuple(pages),
         files=tuple(files),
@@ -1288,7 +1856,11 @@ def _manifest_document(plan: NotePlan, args: argparse.Namespace) -> dict[str, An
         "fileId": plan.file_id,
         "fileName": plan.name,
         "userId": plan.user_id,
-        "parentId": plan.parent_id,
+        "parentId": plan.parent_id or None,
+        "folderPath": plan.folder_path,
+        "chunkIndex": plan.chunk_index,
+        "chunkCount": plan.chunk_count,
+        "maxPagesPerNote": MAX_PAGES_PER_NOTE,
         "logicalNoteRoot": plan.logical_note_root,
         "templateDir": plan.template_dir,
         "pages": [
@@ -1305,11 +1877,12 @@ def _manifest_document(plan: NotePlan, args: argparse.Namespace) -> dict[str, An
         "noteRecord": {
             "fileId": plan.file_id,
             "fileName": plan.name,
-            "parentId": plan.parent_id,
+            "parentId": plan.parent_id or None,
             "type": 12,
         },
         "api": {
             "baseUrl": args.base_url,
+            "getAllNotes": "GET /CloudNotes/api/Notes/GetAll",
             "saveResources": "POST /CloudNotes/api/Resources/AddOrUpdate",
             "saveNote": "POST /CloudNotes/api/Notes/AddOrUpdate",
         },
@@ -1337,6 +1910,8 @@ def _write_note_tree(plan: NotePlan, output_dir: Path) -> Path:
         json.dumps(
             {
                 "fileId": plan.file_id,
+                "chunkIndex": plan.chunk_index,
+                "chunkCount": plan.chunk_count,
                 "pages": [
                     {
                         "versionId": page.version_id,
@@ -1398,7 +1973,12 @@ class _Network:
         except urllib.error.HTTPError as error:
             body = error.read()
             detail = body[:800].decode("utf-8", errors="replace")
-            raise UploadTxtError(
+            error_type = (
+                _UnauthorizedError
+                if error.code == 401
+                else UploadTxtError
+            )
+            raise error_type(
                 f"HTTP {error.code}：{method} {url}\n{detail}"
             ) from None
         except urllib.error.URLError as error:
@@ -1440,6 +2020,205 @@ class _Network:
         return decoded
 
 
+def _normalize_bearer_token(value: str) -> str:
+    token = (value or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
+
+
+def _bool_value(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true")
+
+
+class _AuthSession:
+    """管理 token 和账号密码；遇到 401 时最多重新登录一次。"""
+
+    def __init__(
+        self,
+        *,
+        network: _Network,
+        base_url: str,
+        token: str,
+        user_id: str,
+        username: str,
+        password: str,
+    ) -> None:
+        self.network = network
+        self.base_url = base_url.rstrip("/")
+        self.token = _normalize_bearer_token(token)
+        self.user_id = (user_id or "").strip()
+        self.username = (username or "").strip()
+        self.password = password or ""
+
+    @property
+    def can_login(self) -> bool:
+        return bool(self.username and self.password)
+
+    def ensure_initial_token(self) -> None:
+        if self.token:
+            return
+        if not self.can_login:
+            raise UploadTxtError(
+                "缺少 token：请提供 --token，"
+                "或同时提供 --username 和 --password"
+            )
+        print("未提供 token，正在使用账号密码登录获取 token ...", flush=True)
+        self.login()
+        print("登录成功，已获取 token。", flush=True)
+
+    def login(self) -> None:
+        body = json.dumps(
+            {
+                "userName": self.username,
+                "password": self.password,
+                "clientType": 1,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        url = f"{self.base_url}/api/TokenAuth/Login"
+        try:
+            status, _, raw = self.network.request(
+                url,
+                method="POST",
+                data=body,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+            )
+        except _UnauthorizedError as error:
+            raise UploadTxtError(
+                "登录失败：用户名或密码错误（HTTP 401）"
+            ) from error
+        if not 200 <= status < 300:
+            detail = raw[:500].decode("utf-8", errors="replace")
+            raise UploadTxtError(
+                f"登录失败：HTTP {status} {url}\n{detail}".rstrip()
+            )
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except Exception as error:
+            raise UploadTxtError(f"登录失败：响应不是 JSON：{error}") from None
+        if not isinstance(decoded, dict):
+            raise UploadTxtError("登录失败：响应结构异常")
+        _ensure_api_ok(decoded, "登录失败")
+        result = decoded.get("result")
+        if not isinstance(result, dict):
+            raise UploadTxtError("登录失败：响应缺少 result")
+
+        token = _normalize_bearer_token(
+            str(result.get("accessToken") or "")
+        )
+        if not token:
+            if _bool_value(result.get("needSmsVerification")):
+                mobile = str(result.get("mobile") or "").strip()
+                mobile_text = f"（{mobile}）" if mobile else ""
+                raise UploadTxtError(
+                    f"登录需要短信验证{mobile_text}，当前脚本不支持验证码流程；"
+                    "请先在官方客户端完成验证，或改用 --token"
+                )
+            raise UploadTxtError("登录失败：服务端未返回 accessToken")
+        self.token = token
+        login_user_id = str(result.get("userId") or "").strip()
+        if not self.user_id and login_user_id:
+            self.user_id = login_user_id
+
+    def _authorized_send(
+        self,
+        *,
+        url: str,
+        method: str,
+        data: bytes | None,
+        headers: dict[str, str],
+    ) -> tuple[int, dict[str, str], bytes] | None:
+        request_headers = dict(headers)
+        request_headers["Authorization"] = f"Bearer {self.token}"
+        try:
+            response = self.network.request(
+                url,
+                method=method,
+                data=data,
+                headers=request_headers,
+            )
+        except _UnauthorizedError:
+            return None
+        if response[0] == 401:
+            return None
+        return response
+
+    def authorized_request(
+        self,
+        url: str,
+        *,
+        method: str,
+        data: bytes | None,
+        headers: dict[str, str],
+    ) -> tuple[int, dict[str, str], bytes]:
+        response = self._authorized_send(
+            url=url,
+            method=method,
+            data=data,
+            headers=headers,
+        )
+        if response is not None:
+            return response
+        if not self.can_login:
+            raise UploadTxtError(
+                "token 已失效或无效（HTTP 401），且未提供 "
+                "--username/--password，无法重新获取 token"
+            )
+
+        print("token 已失效，正在使用账号密码重新获取 token ...", flush=True)
+        try:
+            self.login()
+        except UploadTxtError as error:
+            raise UploadTxtError(
+                f"token 已失效，重新获取 token 失败：{error}"
+            ) from error
+        print("已重新获取 token，正在重试当前请求 ...", flush=True)
+
+        response = self._authorized_send(
+            url=url,
+            method=method,
+            data=data,
+            headers=headers,
+        )
+        if response is None:
+            raise UploadTxtError(
+                "重新获取 token 后当前请求仍返回 HTTP 401，已停止"
+            )
+        return response
+
+    def post_json(self, url: str, payload: Any) -> dict[str, Any]:
+        body = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        status, _, raw = self.authorized_request(
+            url,
+            method="POST",
+            data=body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        if not 200 <= status < 300:
+            raise UploadTxtError(f"接口返回 HTTP {status}：{url}")
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except Exception as error:
+            raise UploadTxtError(f"接口返回不是 JSON：{url}：{error}") from None
+        if not isinstance(decoded, dict):
+            raise UploadTxtError(f"接口返回结构异常：{url}")
+        return decoded
+
+
 def _ensure_api_ok(decoded: dict[str, Any], message: str) -> None:
     code = decoded.get("code")
     if code is not None:
@@ -1451,16 +2230,22 @@ def _ensure_api_ok(decoded: dict[str, Any], message: str) -> None:
             raise UploadTxtError(f"{message}：{decoded.get('msg') or code}")
     if decoded.get("success") is False:
         error = decoded.get("error") or decoded.get("message") or "未知错误"
+        if isinstance(error, dict):
+            error = (
+                error.get("message")
+                or error.get("details")
+                or error.get("msg")
+                or error
+            )
         raise UploadTxtError(f"{message}：{error}")
 
 
 def _post_encrypted_json(
     *,
-    network: _Network,
+    auth: _AuthSession,
     base_url: str,
     path: str,
     payload: Any,
-    token: str,
     timeout: float,
     aes_key: str,
 ) -> dict[str, Any]:
@@ -1468,14 +2253,11 @@ def _post_encrypted_json(
         payload, ensure_ascii=False, separators=(",", ":")
     )
     cipher = aes_ecb_pkcs7_base64(plaintext, aes_key)
-    status, _, raw = network.request(
+    status, _, raw = auth.authorized_request(
         base_url.rstrip("/") + path,
         method="POST",
         data=cipher.encode("ascii"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
+        headers={"Content-Type": "application/json"},
     )
     if not 200 <= status < 300:
         raise UploadTxtError(f"接口返回 HTTP {status}：{path}")
@@ -1489,20 +2271,231 @@ def _post_encrypted_json(
     return decoded
 
 
+def _get_api_json(
+    *,
+    auth: _AuthSession,
+    base_url: str,
+    path: str,
+    timeout: float,
+) -> dict[str, Any]:
+    status, _, raw = auth.authorized_request(
+        base_url.rstrip("/") + path,
+        method="GET",
+        data=None,
+        headers={"Accept": "application/json"},
+    )
+    if not 200 <= status < 300:
+        raise UploadTxtError(f"接口返回 HTTP {status}：{path}")
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except Exception as error:
+        raise UploadTxtError(f"接口返回不是 JSON：{path}：{error}") from None
+    if not isinstance(decoded, dict):
+        raise UploadTxtError(f"接口返回结构异常：{path}")
+    return decoded
+
+
+def _decrypt_api_payload(
+    decoded: dict[str, Any],
+    *,
+    aes_key: str,
+    message: str,
+) -> dict[str, Any]:
+    cipher = decoded.get("data")
+    if not isinstance(cipher, str) or not cipher.strip():
+        raise UploadTxtError(f"{message}：响应缺少加密的 data")
+    try:
+        plaintext = aes_ecb_pkcs7_base64_decrypt(cipher, aes_key)
+    except Exception as error:
+        raise UploadTxtError(
+            f"{message}：无法解密响应（请检查 --aes-date）"
+        ) from error
+    try:
+        payload = json.loads(plaintext)
+    except Exception as error:
+        raise UploadTxtError(f"{message}：解密结果不是 JSON") from error
+    if not isinstance(payload, dict):
+        raise UploadTxtError(f"{message}：解密结果结构异常")
+    return payload
+
+
+def _folder_path_segments(folder_path: str) -> list[str]:
+    raw = (folder_path or "").strip().replace("\\", "/")
+    if raw in ("", "/"):
+        return []
+    segments = [part for part in raw.split("/") if part]
+    if not segments:
+        return []
+    if any(part in (".", "..") for part in segments):
+        raise UploadTxtError("文件夹路径不能包含 . 或 ..")
+    return segments
+
+
+def _normalize_folder_path(folder_path: str) -> str:
+    segments = _folder_path_segments(folder_path)
+    return "/" + "/".join(segments) if segments else "/"
+
+
+def _note_node_type(node: dict[str, Any]) -> int:
+    try:
+        return int(node.get("type"))
+    except (TypeError, ValueError):
+        return -1
+
+
+def _note_node_is_recycle(node: dict[str, Any]) -> bool:
+    value = node.get("isRecycleBin")
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true")
+    return bool(value)
+
+
+def _fetch_all_note_nodes(
+    *,
+    auth: _AuthSession,
+    base_url: str,
+    aes_key: str,
+    timeout: float,
+) -> list[dict[str, Any]]:
+    decoded = _get_api_json(
+        auth=auth,
+        base_url=base_url,
+        path="/CloudNotes/api/Notes/GetAll",
+        timeout=timeout,
+    )
+    _ensure_api_ok(decoded, "读取云笔记目录失败")
+    payload = _decrypt_api_payload(
+        decoded,
+        aes_key=aes_key,
+        message="读取云笔记目录失败",
+    )
+    nodes = payload.get("noteList")
+    if not isinstance(nodes, list):
+        raise UploadTxtError("读取云笔记目录失败：响应缺少 noteList")
+    return [node for node in nodes if isinstance(node, dict)]
+
+
+def _resolve_folder_id(
+    *,
+    auth: _AuthSession,
+    base_url: str,
+    aes_key: str,
+    timeout: float,
+    folder_path: str,
+) -> str:
+    normalized = _normalize_folder_path(folder_path)
+    segments = _folder_path_segments(normalized)
+    if not segments:
+        return "0"
+
+    nodes = _fetch_all_note_nodes(
+        auth=auth,
+        base_url=base_url,
+        aes_key=aes_key,
+        timeout=timeout,
+    )
+    by_parent: dict[str, list[dict[str, Any]]] = {}
+    for node in nodes:
+        if _note_node_is_recycle(node) or _note_node_type(node) != 0:
+            continue
+        file_id = str(node.get("fileId") or "").strip()
+        if not file_id:
+            continue
+        parent_id = str(node.get("parentId") or "0").strip() or "0"
+        by_parent.setdefault(parent_id, []).append(node)
+
+    parent_id = "0"
+    for segment in segments:
+        children = by_parent.get(parent_id, [])
+        matches = [
+            node
+            for node in children
+            if isinstance(node.get("fileName"), str)
+            and node.get("fileName") == segment
+        ]
+        if not matches:
+            available = sorted(
+                {
+                    str(node.get("fileName"))
+                    for node in children
+                    if node.get("fileName")
+                }
+            )
+            shown = "、".join(available[:20])
+            if len(available) > 20:
+                shown += "…"
+            hint = f"；可用文件夹：{shown}" if shown else "；该层没有文件夹"
+            raise UploadTxtError(
+                f"云端找不到文件夹路径 {normalized}："
+                f"parentId={parent_id} 下没有名为 {segment!r} 的文件夹{hint}"
+            )
+        if len(matches) > 1:
+            ids = "、".join(
+                str(node.get("fileId") or "")
+                for node in matches
+            )
+            raise UploadTxtError(
+                f"云端文件夹路径 {normalized} 存在多个名为 {segment!r} "
+                f"的节点（parentId={parent_id}）：{ids}"
+            )
+        parent_id = str(matches[0].get("fileId") or "").strip()
+        if not parent_id:
+            raise UploadTxtError(
+                f"云端文件夹路径 {normalized} 的 {segment!r} 缺少 fileId"
+            )
+    return parent_id
+
+
+def _prepare_upload_target(
+    *,
+    args: argparse.Namespace,
+    auth: _AuthSession,
+) -> tuple[str, str]:
+    if not auth.token:
+        raise UploadTxtError("缺少 token")
+    if not args.user_id and auth.user_id:
+        args.user_id = auth.user_id
+    if not args.user_id:
+        raise UploadTxtError("缺少 userId")
+    _validate_user_id(args.user_id)
+
+    aes_day = date.today()
+    if args.aes_date:
+        try:
+            aes_day = date.fromisoformat(args.aes_date)
+        except ValueError as error:
+            raise UploadTxtError("--aes-date 格式必须是 YYYY-MM-DD") from error
+    aes_key = zy_aes_key_for(aes_day)
+
+    folder_path = _normalize_folder_path(args.folder_path)
+    parent_id = (args.parent_id or "").strip()
+    if parent_id:
+        print(f"云端目标文件夹：parentId={parent_id}", flush=True)
+    else:
+        print(f"正在解析云端目标文件夹：{folder_path}", flush=True)
+        parent_id = _resolve_folder_id(
+            auth=auth,
+            base_url=args.base_url,
+            aes_key=aes_key,
+            timeout=args.timeout,
+            folder_path=folder_path,
+        )
+        print(f"云端目标文件夹：{folder_path} -> parentId={parent_id}", flush=True)
+    return aes_key, parent_id
+
+
 def _generate_sts_token(
     *,
-    network: _Network,
+    auth: _AuthSession,
     base_url: str,
-    token: str,
     user_id: str,
     nonce: str,
-    timeout: float,
 ) -> dict[str, Any]:
     ts = int(time.time() * 1000)
     sign = _md5_upper(
         f"{user_id}+note_v2+res+2++0+{nonce}+{ts}".encode("utf-8")
     )
-    decoded = network.post_json(
+    decoded = auth.post_json(
         base_url.rstrip("/")
         + "/api/services/app/ObjectStorage/GenerateTokenV2Async",
         {
@@ -1515,8 +2508,6 @@ def _generate_sts_token(
             "ts": ts,
             "sign": sign,
         },
-        token=token,
-        timeout=timeout,
     )
     if decoded.get("success") is False:
         error = decoded.get("error") or decoded.get("message") or "未知错误"
@@ -1529,23 +2520,19 @@ def _generate_sts_token(
 
 def _upload_to_oss(
     *,
-    network: _Network,
+    auth: _AuthSession,
     base_url: str,
-    token: str,
     user_id: str,
     file_id: str,
     remote_file_name: str,
     data: bytes,
     mime: str,
-    timeout: float,
 ) -> str:
     credential = _generate_sts_token(
-        network=network,
+        auth=auth,
         base_url=base_url,
-        token=token,
         user_id=user_id,
         nonce=file_id,
-        timeout=timeout,
     )
     access_key_id = str(credential["accessKeyId"])
     access_key_secret = str(credential["accessKeySecret"])
@@ -1586,7 +2573,7 @@ def _upload_to_oss(
         ).digest()
     ).decode("ascii")
 
-    status, _, response_body = network.request(
+    status, _, response_body = auth.network.request(
         url,
         method="PUT",
         data=data,
@@ -1615,27 +2602,10 @@ def _upload_plan(
     *,
     plan: NotePlan,
     args: argparse.Namespace,
-    network: _Network,
+    auth: _AuthSession,
+    aes_key: str,
+    parent_id: str,
 ) -> dict[str, Any]:
-    token = args.token
-    if not token:
-        raise UploadTxtError("缺少 token")
-    if not args.user_id:
-        raise UploadTxtError("缺少 userId")
-    _validate_user_id(args.user_id)
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-    if not token:
-        raise UploadTxtError("token 为空")
-
-    aes_day = date.today()
-    if args.aes_date:
-        try:
-            aes_day = date.fromisoformat(args.aes_date)
-        except ValueError as error:
-            raise UploadTxtError("--aes-date 格式必须是 YYYY-MM-DD") from error
-    aes_key = zy_aes_key_for(aes_day)
-
     resources: list[dict[str, Any]] = []
     uploaded_urls: list[str] = []
     note_root = ""
@@ -1651,15 +2621,13 @@ def _upload_plan(
             flush=True,
         )
         url = _upload_to_oss(
-            network=network,
+            auth=auth,
             base_url=args.base_url,
-            token=token,
             user_id=args.user_id,
             file_id=plan.file_id,
             remote_file_name=remote_full,
             data=generated.data,
             mime=_mime_type(generated.remote_relative),
-            timeout=args.timeout,
         )
         suffix = f"/{remote_full}"
         if not url.endswith(suffix):
@@ -1690,11 +2658,10 @@ def _upload_plan(
 
     print("保存资源清单 ...", flush=True)
     _post_encrypted_json(
-        network=network,
+        auth=auth,
         base_url=args.base_url,
         path="/CloudNotes/api/Resources/AddOrUpdate",
         payload=resources,
-        token=token,
         timeout=args.timeout,
         aes_key=aes_key,
     )
@@ -1703,16 +2670,15 @@ def _upload_plan(
     note_payload = {
         "fileId": plan.file_id,
         "fileName": plan.name,
-        "parentId": args.parent_id or "0",
+        "parentId": parent_id or "0",
         "type": 12,
         "fileUrl": note_root + "/",
     }
     _post_encrypted_json(
-        network=network,
+        auth=auth,
         base_url=args.base_url,
         path="/CloudNotes/api/Notes/AddOrUpdate",
         payload=note_payload,
-        token=token,
         timeout=args.timeout,
         aes_key=aes_key,
     )
@@ -1720,6 +2686,10 @@ def _upload_plan(
         "fileId": plan.file_id,
         "fileName": plan.name,
         "parentId": note_payload["parentId"],
+        "folderPath": plan.folder_path,
+        "chunkIndex": plan.chunk_index,
+        "chunkCount": plan.chunk_count,
+        "pageCount": len(plan.pages),
         "fileUrl": note_payload["fileUrl"],
         "resourceCount": len(resources),
         "uploadedUrls": uploaded_urls,
@@ -1765,6 +2735,7 @@ def _read_text_argument(args: argparse.Namespace) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    dotenv_auth = _load_dotenv_auth()
     parser = argparse.ArgumentParser(
         description=(
             "使用官方 MDB 模板生成中育云笔记文字页面，并在显式 --execute "
@@ -1772,13 +2743,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "安全提示：不加 --execute 不会发起任何请求。token 不写入产物。\n"
+            "安全提示：不加 --execute 不会发起任何请求。"
+            "token 和密码不写入产物。\n"
+            "认证配置优先级：命令行参数 > .env > 环境变量；"
+            ".env 支持 ZY_USERNAME / ZY_PASSWORD / ZY_TOKEN / ZY_USER_ID。\n"
             "依赖：python -m pip install objectbox==5.0.0 pillow\n"
             "示例：\n"
             "  python upload_txt.py --text-file demo.txt --name 测试文字笔记 "
             "--user-id 32619\n"
             "  python upload_txt.py --text-file demo.txt --name 测试文字笔记 "
             "--user-id 32619 --token <token> --execute\n"
+            "  python upload_txt.py --text-file demo.txt --name 测试文字笔记 "
+            "--user-id 32619 --username <中育用户名> --password <中育密码> "
+            "--execute\n"
         ),
     )
     source = parser.add_mutually_exclusive_group()
@@ -1798,7 +2775,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_TEMPLATE_DIR),
         help="官方 MDB 模板目录（默认：note91_template/native）",
     )
-    parser.add_argument("--file-id", help="固定 note fileId；不填则生成 33 位 ID")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="并行生成线程数；1 为顺序生成（默认 1，多页时可设 4-8）",
+    )
+    parser.add_argument(
+        "--file-id",
+        help=(
+            "固定 note fileId；不填则生成 33 位 ID；"
+            "会拆成多个笔记时不能指定"
+        ),
+    )
     parser.add_argument(
         "--version-base",
         type=int,
@@ -1806,13 +2795,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--user-id",
-        default=os.environ.get("ZY_USER_ID", ""),
-        help="登录账号的 userId（也支持环境变量 ZY_USER_ID）",
+        default=_dotenv_auth_default(
+            dotenv_auth, "user_id", "ZY_USER_ID"
+        ),
+        help=(
+            "当前账号的 userId；命令行参数 > .env > 环境变量 ZY_USER_ID；"
+            "只用账号密码登录时可由登录响应的 userId 填充"
+        ),
+    )
+    parser.add_argument(
+        "--username",
+        default=_dotenv_auth_default(
+            dotenv_auth, "username", "ZY_USERNAME"
+        ),
+        help=(
+            "中育用户名；与 --password 同时提供时可自动登录获取 token；"
+            "命令行参数 > .env > 环境变量 ZY_USERNAME"
+        ),
+    )
+    parser.add_argument(
+        "--password",
+        default=_dotenv_auth_default(
+            dotenv_auth, "password", "ZY_PASSWORD"
+        ),
+        help=(
+            "中育密码；与 --username 同时提供时可自动登录获取 token；"
+            "命令行参数 > .env > 环境变量 ZY_PASSWORD；"
+            "建议用 .env 或环境变量，避免出现在命令行历史"
+        ),
+    )
+    parser.add_argument(
+        "--folder-path",
+        default=DEFAULT_FOLDER_PATH,
+        help=(
+            "上传目标文件夹路径，默认 /tool/book；"
+            "显式 --parent-id 时改由 parentId 指定"
+        ),
     )
     parser.add_argument(
         "--parent-id",
-        default=os.environ.get("ZY_PARENT_ID", "0"),
-        help="父文件夹 fileId，根目录为 0",
+        default=os.environ.get("ZY_PARENT_ID") or None,
+        help=(
+            "直接指定目标文件夹 fileId（根目录为 0）；"
+            "不填则解析 --folder-path"
+        ),
     )
     parser.add_argument(
         "--base-url",
@@ -1821,8 +2847,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--token",
-        default=os.environ.get("ZY_TOKEN", ""),
-        help="Bearer token 本身（建议用环境变量 ZY_TOKEN）",
+        default=_dotenv_auth_default(dotenv_auth, "token", "ZY_TOKEN"),
+        help=(
+            "Bearer token 本身；命令行参数 > .env > 环境变量 ZY_TOKEN；"
+            "建议用 .env 或环境变量"
+        ),
     )
     parser.add_argument("--token-file", help="从文件读取 token")
     parser.add_argument(
@@ -1841,22 +2870,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--timeout", type=float, default=60.0, help="HTTP 超时秒数")
     parser.add_argument(
+        "--waiting-time",
+        type=float,
+        default=DEFAULT_WAITING_TIME,
+        help=(
+            "多个笔记依次上传时，相邻两个笔记之间的等待秒数"
+            "（默认 30，0 表示不等待）"
+        ),
+    )
+    parser.add_argument(
         "--font-size",
         type=float,
         default=None,
         help="文字字号（默认沿用模板的 TextInfo/Paint 字号）",
     )
     parser.add_argument(
+        "--margin-left",
+        type=float,
+        default=DEFAULT_LEFT_MARGIN,
+        help="文字区域左侧留白（像素，默认 88）",
+    )
+    parser.add_argument(
+        "--margin-top",
+        type=float,
+        default=DEFAULT_TOP_MARGIN,
+        help="文字区域顶部留白（像素，默认 88）",
+    )
+    parser.add_argument(
         "--margin-right",
         type=float,
         default=DEFAULT_RIGHT_MARGIN,
-        help="文字区域右侧留白（像素）",
+        help="文字区域右侧留白（像素，默认 88）",
     )
     parser.add_argument(
         "--margin-bottom",
         type=float,
         default=DEFAULT_BOTTOM_MARGIN,
-        help="文字区域底部留白（像素）",
+        help="文字区域底部留白（像素，默认 88）",
     )
     parser.add_argument(
         "--line-height-ratio",
@@ -1882,10 +2932,22 @@ def _validate_cli(args: argparse.Namespace) -> None:
         raise UploadTxtError("--font-size 超出合理范围")
     if not (0.5 <= args.line_height_ratio <= 5.0):
         raise UploadTxtError("--line-height-ratio 超出合理范围")
-    if args.margin_right < 0 or args.margin_bottom < 0:
+    left_margin = float(getattr(args, "margin_left", DEFAULT_LEFT_MARGIN))
+    top_margin = float(getattr(args, "margin_top", DEFAULT_TOP_MARGIN))
+    if (
+        left_margin < 0
+        or top_margin < 0
+        or args.margin_right < 0
+        or args.margin_bottom < 0
+    ):
         raise UploadTxtError("边距不能为负数")
+    if not (1 <= args.jobs <= 64):
+        raise UploadTxtError("--jobs 必须在 1-64 之间")
     if args.timeout <= 0:
         raise UploadTxtError("--timeout 必须大于 0")
+    if not math.isfinite(args.waiting_time) or args.waiting_time < 0:
+        raise UploadTxtError("--waiting-time 必须是有限的非负数")
+    _normalize_folder_path(args.folder_path)
     if args.file_id:
         _validate_file_id(args.file_id)
     if args.user_id:
@@ -1895,18 +2957,51 @@ def _validate_cli(args: argparse.Namespace) -> None:
             args.token = Path(args.token_file).read_text(encoding="utf-8").strip()
         except OSError as error:
             raise UploadTxtError(f"无法读取 token 文件：{error}") from error
+    if args.token:
+        args.token = _normalize_bearer_token(args.token)
     if args.execute:
-        if not args.token:
+        username = (args.username or "").strip()
+        password = args.password or ""
+        has_credentials = bool(username and password)
+        if bool(username) != bool(password):
+            raise UploadTxtError("--username 和 --password 必须同时提供")
+        if not args.token and not has_credentials:
             raise UploadTxtError(
-                "--execute 需要有效的 token（--token/ZY_TOKEN/--token-file）"
+                "--execute 需要 --token（--token/ZY_TOKEN/--token-file），"
+                "或同时提供 --username 和 --password"
+                "（可用 ZY_USERNAME/ZY_PASSWORD）"
             )
-        if not args.user_id:
-            raise UploadTxtError("--execute 需要 --user-id 或 ZY_USER_ID")
+        if args.token and not args.user_id:
+            raise UploadTxtError(
+                "使用 --token 时需要 --user-id 或 ZY_USER_ID；"
+                "仅使用账号密码登录时可省略 --user-id"
+            )
     if args.aes_date:
         try:
             date.fromisoformat(args.aes_date)
         except ValueError as error:
             raise UploadTxtError("--aes-date 格式必须是 YYYY-MM-DD") from error
+
+
+def _chunk_note_name(base_name: str, index: int, count: int) -> str:
+    if count <= 1:
+        return base_name
+    return f"{base_name}（{index}/{count}）"
+
+
+def _wait_between_note_uploads(
+    seconds: float,
+    *,
+    next_index: int,
+    next_count: int,
+) -> None:
+    if seconds <= 0:
+        return
+    print(
+        f"等待 {seconds:g} 秒后上传第 {next_index}/{next_count} 个笔记...",
+        flush=True,
+    )
+    time.sleep(seconds)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -1932,58 +3027,188 @@ def _run(args: argparse.Namespace) -> int:
     )
     if version_base <= 0:
         raise UploadTxtError("--version-base 必须是正整数")
-    file_id = args.file_id or _generate_file_id()
 
+    layout = _page_layout(args, template)
+    all_chunks = _paginate_text(text, layout)
+    page_groups = _split_page_groups(all_chunks)
+    total_pages = len(all_chunks)
+    total_notes = len(page_groups)
+    if total_notes > 1 and args.file_id:
+        raise UploadTxtError(
+            f"文本共 {total_pages} 页，会拆成 {total_notes} 个笔记，"
+            "此时不能同时指定 --file-id"
+        )
+
+    folder_path = _normalize_folder_path(args.folder_path)
+    jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    auth: _AuthSession | None = None
+    aes_key = ""
+    target_parent_id = (args.parent_id or "").strip()
+    if args.execute:
+        network = _Network(timeout=args.timeout)
+        auth = _AuthSession(
+            network=network,
+            base_url=args.base_url,
+            token=args.token,
+            user_id=args.user_id,
+            username=args.username,
+            password=args.password,
+        )
+        auth.ensure_initial_token()
+        if not args.user_id and auth.user_id:
+            args.user_id = auth.user_id
+        if not args.user_id:
+            raise UploadTxtError(
+                "缺少 userId；无法从登录响应获取，请提供 --user-id"
+            )
+        _validate_user_id(args.user_id)
+        aes_key, target_parent_id = _prepare_upload_target(
+            args=args,
+            auth=auth,
+        )
     plan_user_id = args.user_id or "LOCAL"
-    plan = _build_plan(
-        args=args,
-        text=text,
-        template=template,
-        file_id=file_id,
-        user_id=plan_user_id,
-        version_base=version_base,
-        timestamp=timestamp,
-    )
+
+    if total_notes > 1:
+        print(
+            f"文本共 {total_pages} 页，超过 {MAX_PAGES_PER_NOTE} 页，"
+            f"将拆成 {total_notes} 个笔记。",
+            flush=True,
+        )
 
     output_dir = Path(args.output_dir).expanduser()
-    note_dir = (output_dir / file_id).resolve()
-    if args.overwrite and note_dir.exists():
-        output_resolved = output_dir.expanduser().resolve()
-        if note_dir == output_resolved or output_resolved not in note_dir.parents:
-            raise UploadTxtError("拒绝覆盖输出目录之外的路径")
-        shutil.rmtree(note_dir)
+    output_resolved = output_dir.resolve()
+    uploaded_summaries: list[tuple[int, int, str, str]] = []
+    page_offset = 0
 
-    note_dir = _write_note_tree(plan, output_dir)
-    _write_manifest(note_dir, plan, args)
-
-    print(f"已生成：{note_dir}")
-    print(
-        f"文件：{len(plan.files)} 个，页面：{len(plan.pages)} 页，"
-        f"fileId={plan.file_id}"
-    )
-    for page in plan.pages:
-        print(
-            f"  pageIndex={page.page_index} version={page.version_id} "
-            f"pageId={page.page_id} lines={page.line_count} "
-            f"chars={page.text_length}"
+    for chunk_index, group in enumerate(page_groups, start=1):
+        file_id = (
+            args.file_id
+            if total_notes == 1 and args.file_id
+            else _generate_file_id()
         )
+        name = _chunk_note_name(args.name, chunk_index, total_notes)
+        progress = _GenerationProgress(
+            eta_warmup_pages=max(0.5, float(jobs)) if jobs > 1 else 0.5,
+        )
+
+        def note_progress(
+            done: float,
+            total: int,
+            detail: str,
+            index: int = chunk_index,
+        ) -> None:
+            if total_notes > 1:
+                detail = f"笔记 {index}/{total_notes} · {detail}"
+            progress.update(done, total, detail)
+
+        def note_detail(detail: str, index: int = chunk_index) -> str:
+            if total_notes > 1:
+                return f"笔记 {index}/{total_notes} · {detail}"
+            return detail
+
+        try:
+            plan = _build_plan(
+                args=args,
+                chunks=group,
+                template=template,
+                file_id=file_id,
+                name=name,
+                user_id=plan_user_id,
+                parent_id=target_parent_id,
+                folder_path=folder_path,
+                chunk_index=chunk_index,
+                chunk_count=total_notes,
+                layout=layout,
+                version_base=version_base + page_offset,
+                timestamp=timestamp,
+                on_progress=note_progress,
+            )
+
+            note_dir = (output_dir / file_id).resolve()
+            if args.overwrite and note_dir.exists():
+                if (
+                    note_dir == output_resolved
+                    or output_resolved not in note_dir.parents
+                ):
+                    raise UploadTxtError("拒绝覆盖输出目录之外的路径")
+                shutil.rmtree(note_dir)
+
+            progress.set_detail(note_detail("正在写入本地文件"))
+            note_dir = _write_note_tree(plan, output_dir)
+            _write_manifest(note_dir, plan, args)
+        finally:
+            progress.finish()
+
+        print(f"已生成：{note_dir}")
+        print(
+            f"文件：{len(plan.files)} 个，页面：{len(plan.pages)} 页，"
+            f"fileId={plan.file_id}"
+        )
+        if total_notes > 1:
+            print(
+                f"  分段：第 {chunk_index}/{total_notes} 个笔记，"
+                f"名称：{plan.name}"
+            )
+        for page in plan.pages:
+            print(
+                f"  pageIndex={page.page_index} version={page.version_id} "
+                f"pageId={page.page_id} lines={page.line_count} "
+                f"chars={page.text_length}"
+            )
+        print(f"本地 manifest：{note_dir / '.upload_txt_manifest.json'}")
+
+        if args.execute:
+            assert auth is not None
+            if uploaded_summaries:
+                _wait_between_note_uploads(
+                    float(args.waiting_time),
+                    next_index=chunk_index,
+                    next_count=total_notes,
+                )
+            print(
+                f"上传第 {chunk_index}/{total_notes} 个笔记："
+                f"{plan.name}（{len(plan.pages)} 页）",
+                flush=True,
+            )
+            result = _upload_plan(
+                plan=plan,
+                args=args,
+                auth=auth,
+                aes_key=aes_key,
+                parent_id=target_parent_id,
+            )
+            result_path = note_dir / ".upload_txt_result.json"
+            result_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"上传完成：fileUrl={result['fileUrl']}")
+            print(f"资源数：{result['resourceCount']}")
+            print(f"结果：{result_path}")
+            uploaded_summaries.append(
+                (
+                    result["chunkIndex"],
+                    result["chunkCount"],
+                    result["fileName"],
+                    result["fileId"],
+                )
+            )
+
+        page_offset += len(group)
+
     print(f"模板：{template_dir}")
-    print(f"本地 manifest：{note_dir / '.upload_txt_manifest.json'}")
+    if total_notes > 1:
+        print(f"合计：{total_notes} 个笔记，{total_pages} 页")
+        if args.execute:
+            print("已上传笔记：")
+            for index, count, uploaded_name, uploaded_id in uploaded_summaries:
+                print(
+                    f"  {index}/{count} {uploaded_name} "
+                    f"fileId={uploaded_id}"
+                )
 
     if not args.execute:
         print("准备模式：没有发送任何网络请求。")
-        return 0
-
-    network = _Network(timeout=args.timeout)
-    result = _upload_plan(plan=plan, args=args, network=network)
-    result_path = note_dir / ".upload_txt_result.json"
-    result_path.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    print(f"上传完成：fileUrl={result['fileUrl']}")
-    print(f"资源数：{result['resourceCount']}")
-    print(f"结果：{result_path}")
     return 0
 
 
